@@ -2,6 +2,7 @@ from enum import Enum
 import os
 from os import PathLike
 import sqlite3
+import time
 from typing import Callable, Iterable, Union
 from urllib.parse import ParseResult, urlparse
 import lmdb
@@ -374,10 +375,21 @@ class SqliteCollection(Collection):
     Several logical collections can share one file, by passing a different
     `default_database_name` for each, which becomes its `namespace`.
 
+    If `ttl` (in seconds) is provided, each value (and its feed entry)
+    expires `ttl` seconds after it was last written.  Expired values are
+    invisible to reads immediately, and are deleted from the file during
+    subsequent writes, at most `_PURGE_BATCH_SIZE` rows at a time, so that no
+    single write pays for a large backlog.  There is no background thread.
+    The TTL applies to values written by this instance; values written
+    without one never expire.
+
     Note that WAL mode does not work on network filesystems.
     """
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
+
+    # maximum number of expired rows (per table) deleted by a single write
+    _PURGE_BATCH_SIZE = 1000
 
     # number of rows fetched per query when iterating, so that no read
     # transaction is held open while the caller consumes a generator
@@ -390,7 +402,8 @@ class SqliteCollection(Collection):
             default_database_name: str = 'data',
             build_feed: bool = True,
             port=None,
-            timeout: float = 30):
+            timeout: float = 30,
+            ttl: Union[float, None] = None):
 
         super().__init__()
 
@@ -402,6 +415,10 @@ class SqliteCollection(Collection):
         self.build_feed = build_feed
         self.timeout = timeout
         self._port = port
+
+        if ttl is not None and ttl <= 0:
+            raise ValueError(f'ttl must be a positive number of seconds, but was {ttl}')
+        self.ttl = ttl
 
         self._connections = SqliteConnections(
             self.path, timeout=timeout, on_connect=self._create_schema)
@@ -423,30 +440,69 @@ class SqliteCollection(Collection):
                     f'{self.path} has schema version {version}, but this '
                     f'version of conjure only understands up to {self.SCHEMA_VERSION}')
 
-            c.execute('''
-                CREATE TABLE IF NOT EXISTS data (
-                    namespace TEXT NOT NULL,
-                    key BLOB NOT NULL,
-                    value BLOB NOT NULL,
-                    content_type TEXT,
-                    PRIMARY KEY (namespace, key)
-                )
-            ''')
-            c.execute('''
-                CREATE TABLE IF NOT EXISTS feed (
-                    namespace TEXT NOT NULL,
-                    feed_key BLOB NOT NULL,
-                    key BLOB NOT NULL,
-                    PRIMARY KEY (namespace, feed_key)
-                )
-            ''')
-            c.execute('''
-                CREATE TABLE IF NOT EXISTS offsets (
-                    namespace TEXT PRIMARY KEY,
-                    offset BLOB NOT NULL
-                )
-            ''')
+            if version < 1:
+                self._create_schema_v1(c)
+            if version < 2:
+                self._migrate_to_v2(c)
             c.execute(f'PRAGMA user_version = {self.SCHEMA_VERSION}')
+
+    @staticmethod
+    def _create_schema_v1(c: sqlite3.Connection):
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS data (
+                namespace TEXT NOT NULL,
+                key BLOB NOT NULL,
+                value BLOB NOT NULL,
+                content_type TEXT,
+                PRIMARY KEY (namespace, key)
+            )
+        ''')
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS feed (
+                namespace TEXT NOT NULL,
+                feed_key BLOB NOT NULL,
+                key BLOB NOT NULL,
+                PRIMARY KEY (namespace, feed_key)
+            )
+        ''')
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS offsets (
+                namespace TEXT PRIMARY KEY,
+                offset BLOB NOT NULL
+            )
+        ''')
+
+    @staticmethod
+    def _migrate_to_v2(c: sqlite3.Connection):
+        # expiration times, in seconds since the epoch.  NULL means "never"
+        for table in ('data', 'feed'):
+            c.execute(f'ALTER TABLE {table} ADD COLUMN expires_at REAL')
+            c.execute(f'''
+                CREATE INDEX IF NOT EXISTS {table}_expires_at
+                ON {table} (expires_at) WHERE expires_at IS NOT NULL
+            ''')
+
+    # rows that haven't expired, given the current time as a parameter
+    _LIVE = '(expires_at IS NULL OR expires_at > ?)'
+
+    def _expires_at(self, now: float) -> Union[float, None]:
+        return None if self.ttl is None else now + self.ttl
+
+    def _purge_expired(self, txn: sqlite3.Connection, now: float):
+        """
+        Delete (a bounded number of) expired rows, from every namespace in
+        this file, since expiration times are absolute
+        """
+        for table in ('data', 'feed'):
+            txn.execute(
+                f'''
+                DELETE FROM {table} WHERE rowid IN (
+                    SELECT rowid FROM {table}
+                    WHERE expires_at IS NOT NULL AND expires_at <= ?
+                    LIMIT {self._PURGE_BATCH_SIZE}
+                )
+                ''',
+                (now,))
 
     def transaction(self):
         """
@@ -502,7 +558,7 @@ class SqliteCollection(Collection):
         conn = self._connection
         query = f'''
             SELECT {key_column}, {columns} FROM {table}
-            WHERE namespace = ? AND {key_column} {{op}} ?
+            WHERE namespace = ? AND {key_column} {{op}} ? AND {self._LIVE}
             ORDER BY {key_column}
             LIMIT {self._PAGE_SIZE}
         '''
@@ -511,7 +567,7 @@ class SqliteCollection(Collection):
         last = start_key
         while True:
             rows = conn.execute(
-                query.format(op=op), (self.namespace, last)).fetchall()
+                query.format(op=op), (self.namespace, last, time.time())).fetchall()
             for row in rows:
                 key = bytes(row[0])
                 if prefix is not None and not key.startswith(prefix):
@@ -537,16 +593,16 @@ class SqliteCollection(Collection):
 
     def content_length(self, key) -> int:
         row = self._connection.execute(
-            'SELECT length(value) FROM data WHERE namespace = ? AND key = ?',
-            (self.namespace, ensure_bytes(key))).fetchone()
+            f'SELECT length(value) FROM data WHERE namespace = ? AND key = ? AND {self._LIVE}',
+            (self.namespace, ensure_bytes(key), time.time())).fetchone()
         if row is None:
             raise KeyError(key)
         return row[0]
 
     def __contains__(self, key: Union[str, bytes]):
         row = self._connection.execute(
-            'SELECT 1 FROM data WHERE namespace = ? AND key = ?',
-            (self.namespace, ensure_bytes(key))).fetchone()
+            f'SELECT 1 FROM data WHERE namespace = ? AND key = ? AND {self._LIVE}',
+            (self.namespace, ensure_bytes(key), time.time())).fetchone()
         return row is not None
 
     def iter_prefix(
@@ -570,12 +626,24 @@ class SqliteCollection(Collection):
         key = ensure_bytes(key)
 
         with self.transaction() as txn:
+            now = time.time()
+            expires_at = self._expires_at(now)
+
+            self._purge_expired(txn, now)
+
             txn.execute(
                 '''
-                INSERT OR REPLACE INTO data (namespace, key, value, content_type)
-                VALUES (?, ?, ?, ?)
+                INSERT OR REPLACE INTO data
+                    (namespace, key, value, content_type, expires_at)
+                VALUES (?, ?, ?, ?, ?)
                 ''',
-                (self.namespace, key, ensure_bytes(value), _content_type_str(content_type)))
+                (
+                    self.namespace,
+                    key,
+                    ensure_bytes(value),
+                    _content_type_str(content_type),
+                    expires_at
+                ))
 
             if self.build_feed:
                 timestamp = timestamp_id()
@@ -583,14 +651,17 @@ class SqliteCollection(Collection):
                 feed_key = ensure_bytes(
                     f'{base_key.decode()}_{timestamp.decode()}')
                 txn.execute(
-                    'INSERT INTO feed (namespace, feed_key, key) VALUES (?, ?, ?)',
-                    (self.namespace, feed_key, key))
+                    '''
+                    INSERT INTO feed (namespace, feed_key, key, expires_at)
+                    VALUES (?, ?, ?, ?)
+                    ''',
+                    (self.namespace, feed_key, key, expires_at))
                 self.set_offset(feed_key, txn=txn)
 
     def __getitem__(self, key) -> bytes:
         row = self._connection.execute(
-            'SELECT value FROM data WHERE namespace = ? AND key = ?',
-            (self.namespace, ensure_bytes(key))).fetchone()
+            f'SELECT value FROM data WHERE namespace = ? AND key = ? AND {self._LIVE}',
+            (self.namespace, ensure_bytes(key), time.time())).fetchone()
         if row is None:
             raise KeyError(key)
         return bytes(row[0])

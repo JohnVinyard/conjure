@@ -1,3 +1,5 @@
+import sqlite3
+from unittest.mock import patch
 from unittest import TestCase
 from urllib.parse import urlparse
 from uuid import uuid4 as v4
@@ -437,3 +439,156 @@ class SqliteCollectionTests(TestCase):
         self.assertEqual('text/plain', rows[b'text'])
         self.assertEqual('audio/wav', rows[b'audio'])
         self.assertIsNone(rows[b'none'])
+
+
+class FakeClock(object):
+    def __init__(self, now: float = 1_000_000):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float):
+        self.now += seconds
+
+
+class SqliteTtlTests(TestCase):
+
+    def setUp(self) -> None:
+        self.path = f'tests/tmp/{v4().hex}.sqlite'
+        self.clock = FakeClock()
+        patcher = patch('conjure.storage.time.time', self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.db = SqliteCollection(self.path, ttl=10)
+        self.content_type = 'text/plain'
+
+    def tearDown(self) -> None:
+        self.db.destroy()
+
+    def _row_count(self, table: str) -> int:
+        return self.db._connection.execute(
+            f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+
+    def test_rejects_non_positive_ttl(self):
+        self.assertRaises(ValueError, lambda: SqliteCollection(self.path, ttl=0))
+        self.assertRaises(ValueError, lambda: SqliteCollection(self.path, ttl=-1))
+
+    def test_value_is_readable_before_it_expires(self):
+        self.db.put(b'func_key', b'value', self.content_type)
+        self.clock.advance(9.9)
+
+        self.assertEqual(b'value', self.db[b'func_key'])
+        self.assertIn(b'func_key', self.db)
+        self.assertEqual(5, self.db.content_length(b'func_key'))
+        self.assertEqual([b'func_key'], list(self.db.iter_prefix('')))
+        self.assertEqual(1, len(list(self.db.feed(b'func'))))
+
+    def test_expired_value_is_invisible_without_any_write(self):
+        self.db.put(b'func_key', b'value', self.content_type)
+        self.clock.advance(10)
+
+        self.assertRaises(KeyError, lambda: self.db[b'func_key'])
+        self.assertNotIn(b'func_key', self.db)
+        self.assertRaises(KeyError, lambda: self.db.content_length(b'func_key'))
+        self.assertEqual([], list(self.db.iter_prefix('')))
+        self.assertEqual([], list(self.db.feed(b'func')))
+
+        # still physically present, until the next write
+        self.assertEqual(1, self._row_count('data'))
+        self.assertEqual(1, self._row_count('feed'))
+
+    def test_expired_rows_are_deleted_by_the_next_write(self):
+        self.db.put(b'func_old', b'value', self.content_type)
+        self.clock.advance(11)
+        self.db.put(b'func_new', b'value', self.content_type)
+
+        self.assertEqual(1, self._row_count('data'))
+        self.assertEqual(1, self._row_count('feed'))
+        self.assertEqual([b'func_new'], list(self.db.iter_prefix('')))
+
+    def test_unexpired_rows_survive_a_write(self):
+        self.db.put(b'func_a', b'value', self.content_type)
+        self.clock.advance(5)
+        self.db.put(b'func_b', b'value', self.content_type)
+
+        self.assertEqual(2, self._row_count('data'))
+        self.assertEqual([b'func_a', b'func_b'], list(self.db.iter_prefix('')))
+
+    def test_rewriting_a_key_refreshes_its_ttl(self):
+        self.db.put(b'func_key', b'first', self.content_type)
+        self.clock.advance(8)
+        self.db.put(b'func_key', b'second', self.content_type)
+        self.clock.advance(8)
+
+        self.assertEqual(b'second', self.db[b'func_key'])
+        # only the feed entry for the first write has expired
+        self.assertEqual(1, len(list(self.db.feed(b'func'))))
+
+    def test_values_written_without_ttl_never_expire(self):
+        forever = SqliteCollection(self.path, default_database_name='forever')
+        forever.put(b'func_key', b'value', self.content_type)
+        self.clock.advance(1_000_000)
+        self.db.put(b'func_other', b'value', self.content_type)
+
+        self.assertEqual(b'value', forever[b'func_key'])
+        forever.close()
+
+    def test_writes_without_ttl_also_purge_expired_rows(self):
+        self.db.put(b'func_key', b'value', self.content_type)
+        self.clock.advance(11)
+
+        forever = SqliteCollection(self.path, default_database_name='forever')
+        forever.put(b'func_key', b'value', self.content_type)
+
+        self.assertEqual(1, self._row_count('data'))
+        forever.close()
+
+    def test_expiration_survives_reopening_without_ttl(self):
+        self.db.put(b'func_key', b'value', self.content_type)
+        self.db.close()
+
+        reopened = SqliteCollection(self.path)
+        self.assertEqual(b'value', reopened[b'func_key'])
+        self.clock.advance(10)
+        self.assertNotIn(b'func_key', reopened)
+        reopened.close()
+
+    def test_a_single_write_purges_a_bounded_number_of_rows(self):
+        n_keys = 25
+        for i in range(n_keys):
+            self.db.put(f'func_{i:03d}', b'value', self.content_type)
+        self.clock.advance(11)
+
+        with patch.object(SqliteCollection, '_PURGE_BATCH_SIZE', 10):
+            self.db.put(b'func_new', b'value', self.content_type)
+            self.assertEqual(n_keys - 10 + 1, self._row_count('data'))
+
+            self.db.put(b'func_newer', b'value', self.content_type)
+            self.db.put(b'func_newest', b'value', self.content_type)
+
+        self.assertEqual(3, self._row_count('data'))
+        self.assertEqual(3, self._row_count('feed'))
+
+    def test_migrates_version_1_files(self):
+        self.db.destroy()
+
+        # a file written by the previous version of conjure
+        conn = sqlite3.connect(self.path, isolation_level=None)
+        SqliteCollection._create_schema_v1(conn)
+        conn.execute(
+            'INSERT INTO data (namespace, key, value) VALUES (?, ?, ?)',
+            ('data', b'func_old', b'old value'))
+        conn.execute('PRAGMA user_version = 1')
+        conn.close()
+
+        self.db = SqliteCollection(self.path, ttl=10)
+        self.db.put(b'func_new', b'new value', self.content_type)
+        self.clock.advance(10)
+
+        version = self.db._connection.execute('PRAGMA user_version').fetchone()[0]
+        self.assertEqual(SqliteCollection.SCHEMA_VERSION, version)
+        # pre-existing values have no expiration
+        self.assertEqual(b'old value', self.db[b'func_old'])
+        self.assertNotIn(b'func_new', self.db)
