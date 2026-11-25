@@ -383,10 +383,23 @@ class SqliteCollection(Collection):
     The TTL applies to values written by this instance; values written
     without one never expire.
 
+    If `size_limit_mb` is provided, the total size of the values in this
+    collection's namespace is kept at or below that many megabytes (1 MB =
+    2**20 bytes), by deleting the oldest values (and their feed entries) in
+    the order they were written, first in, first out.  Rewriting a key counts
+    as a new write, but reading one does not, so this is not an LRU cache.
+    Only values are counted, not keys, feed entries or SQLite's own overhead,
+    and space freed in the file is reused rather than returned to the
+    filesystem.  Like the TTL, the limit is enforced by writes made through
+    this instance, and a single value larger than the limit is rejected with
+    a `ValueError`.
+
     Note that WAL mode does not work on network filesystems.
     """
 
-    SCHEMA_VERSION = 2
+    SCHEMA_VERSION = 3
+
+    _BYTES_PER_MB = 2 ** 20
 
     # maximum number of expired rows (per table) deleted by a single write
     _PURGE_BATCH_SIZE = 1000
@@ -403,7 +416,8 @@ class SqliteCollection(Collection):
             build_feed: bool = True,
             port=None,
             timeout: float = 30,
-            ttl: Union[float, None] = None):
+            ttl: Union[float, None] = None,
+            size_limit_mb: Union[float, None] = None):
 
         super().__init__()
 
@@ -419,6 +433,13 @@ class SqliteCollection(Collection):
         if ttl is not None and ttl <= 0:
             raise ValueError(f'ttl must be a positive number of seconds, but was {ttl}')
         self.ttl = ttl
+
+        if size_limit_mb is not None and size_limit_mb <= 0:
+            raise ValueError(
+                f'size_limit_mb must be a positive number of megabytes, but was {size_limit_mb}')
+        self.size_limit_mb = size_limit_mb
+        self.size_limit_bytes = None if size_limit_mb is None \
+            else int(size_limit_mb * self._BYTES_PER_MB)
 
         self._connections = SqliteConnections(
             self.path, timeout=timeout, on_connect=self._create_schema)
@@ -444,6 +465,8 @@ class SqliteCollection(Collection):
                 self._create_schema_v1(c)
             if version < 2:
                 self._migrate_to_v2(c)
+            if version < 3:
+                self._migrate_to_v3(c)
             c.execute(f'PRAGMA user_version = {self.SCHEMA_VERSION}')
 
     @staticmethod
@@ -481,6 +504,102 @@ class SqliteCollection(Collection):
                 CREATE INDEX IF NOT EXISTS {table}_expires_at
                 ON {table} (expires_at) WHERE expires_at IS NOT NULL
             ''')
+
+    @staticmethod
+    def _migrate_to_v3(c: sqlite3.Connection):
+        # write order within a namespace, for first-in, first-out eviction.
+        # Existing rows keep (roughly) the order in which they were inserted
+        c.execute('ALTER TABLE data ADD COLUMN seq INTEGER')
+        c.execute('UPDATE data SET seq = rowid')
+        c.execute('CREATE INDEX IF NOT EXISTS data_seq ON data (namespace, seq)')
+
+        # so that the feed entries of evicted keys can be found
+        c.execute('CREATE INDEX IF NOT EXISTS feed_by_key ON feed (namespace, key)')
+
+        # the total size of each namespace's values, kept up to date by
+        # triggers, so that it never has to be recomputed.  Note that rows
+        # deleted by INSERT OR REPLACE don't fire delete triggers, so values
+        # must be written with an upsert instead.
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS sizes (
+                namespace TEXT PRIMARY KEY,
+                bytes INTEGER NOT NULL
+            )
+        ''')
+        c.execute('''
+            INSERT INTO sizes (namespace, bytes)
+            SELECT namespace, SUM(length(value)) FROM data GROUP BY namespace
+        ''')
+        c.execute('''
+            CREATE TRIGGER IF NOT EXISTS data_size_insert AFTER INSERT ON data
+            BEGIN
+                INSERT INTO sizes (namespace, bytes)
+                VALUES (NEW.namespace, length(NEW.value))
+                ON CONFLICT (namespace) DO UPDATE SET bytes = bytes + excluded.bytes;
+            END
+        ''')
+        c.execute('''
+            CREATE TRIGGER IF NOT EXISTS data_size_delete AFTER DELETE ON data
+            BEGIN
+                UPDATE sizes SET bytes = bytes - length(OLD.value)
+                WHERE namespace = OLD.namespace;
+            END
+        ''')
+        c.execute('''
+            CREATE TRIGGER IF NOT EXISTS data_size_update AFTER UPDATE OF value ON data
+            BEGIN
+                UPDATE sizes SET bytes = bytes - length(OLD.value)
+                WHERE namespace = OLD.namespace;
+                UPDATE sizes SET bytes = bytes + length(NEW.value)
+                WHERE namespace = NEW.namespace;
+            END
+        ''')
+
+    @property
+    def size_in_bytes(self) -> int:
+        """
+        The total size of the values stored in this namespace, including any
+        that have expired, but haven't yet been deleted
+        """
+        row = self._connection.execute(
+            'SELECT bytes FROM sizes WHERE namespace = ?',
+            (self.namespace,)).fetchone()
+        return 0 if row is None else row[0]
+
+    def _evict(self, txn: sqlite3.Connection, keep: bytes):
+        """
+        Delete the oldest values in this namespace (other than `keep`), and
+        their feed entries, until the namespace fits within the size limit
+        """
+        row = txn.execute(
+            'SELECT bytes FROM sizes WHERE namespace = ?',
+            (self.namespace,)).fetchone()
+        excess = (0 if row is None else row[0]) - self.size_limit_bytes
+        if excess <= 0:
+            return
+
+        evicted = []
+        freed = 0
+        cursor = txn.execute(
+            '''
+            SELECT key, length(value) FROM data
+            WHERE namespace = ? AND key != ?
+            ORDER BY seq
+            ''',
+            (self.namespace, keep))
+        try:
+            for key, size in cursor:
+                evicted.append((self.namespace, key))
+                freed += size
+                if freed >= excess:
+                    break
+        finally:
+            cursor.close()
+
+        txn.executemany(
+            'DELETE FROM data WHERE namespace = ? AND key = ?', evicted)
+        txn.executemany(
+            'DELETE FROM feed WHERE namespace = ? AND key = ?', evicted)
 
     # rows that haven't expired, given the current time as a parameter
     _LIVE = '(expires_at IS NULL OR expires_at > ?)'
@@ -624,6 +743,13 @@ class SqliteCollection(Collection):
 
     def put(self, key: Union[str, bytes], value: Union[str, bytes], content_type: str):
         key = ensure_bytes(key)
+        value = ensure_bytes(value)
+
+        if self.size_limit_bytes is not None and len(value) > self.size_limit_bytes:
+            raise ValueError(
+                f'A value of {len(value)} bytes can never fit within this '
+                f'collection\'s size limit of {self.size_limit_mb} MB '
+                f'({self.size_limit_bytes} bytes)')
 
         with self.transaction() as txn:
             now = time.time()
@@ -631,19 +757,32 @@ class SqliteCollection(Collection):
 
             self._purge_expired(txn, now)
 
+            # an upsert rather than INSERT OR REPLACE, so that the triggers
+            # maintaining the namespace's size always fire
             txn.execute(
                 '''
-                INSERT OR REPLACE INTO data
-                    (namespace, key, value, content_type, expires_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO data
+                    (namespace, key, value, content_type, expires_at, seq)
+                VALUES (?, ?, ?, ?, ?, (
+                    SELECT COALESCE(MAX(seq), 0) + 1 FROM data WHERE namespace = ?
+                ))
+                ON CONFLICT (namespace, key) DO UPDATE SET
+                    value = excluded.value,
+                    content_type = excluded.content_type,
+                    expires_at = excluded.expires_at,
+                    seq = excluded.seq
                 ''',
                 (
                     self.namespace,
                     key,
-                    ensure_bytes(value),
+                    value,
                     _content_type_str(content_type),
-                    expires_at
+                    expires_at,
+                    self.namespace
                 ))
+
+            if self.size_limit_bytes is not None:
+                self._evict(txn, keep=key)
 
             if self.build_feed:
                 timestamp = timestamp_id()

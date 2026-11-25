@@ -592,3 +592,216 @@ class SqliteTtlTests(TestCase):
         # pre-existing values have no expiration
         self.assertEqual(b'old value', self.db[b'func_old'])
         self.assertNotIn(b'func_new', self.db)
+
+
+class SqliteSizeLimitTests(TestCase):
+
+    # a limit of 100 bytes, expressed in megabytes
+    limit_bytes = 100
+    limit_mb = limit_bytes / 2 ** 20
+
+    def setUp(self) -> None:
+        self.path = f'tests/tmp/{v4().hex}.sqlite'
+        self.db = SqliteCollection(self.path, size_limit_mb=self.limit_mb)
+        self.content_type = 'text/plain'
+
+    def tearDown(self) -> None:
+        self.db.destroy()
+
+    def _put(self, key, size: int, db: SqliteCollection = None):
+        (db or self.db).put(key, b'x' * size, self.content_type)
+
+    def _keys(self, db: SqliteCollection = None):
+        return set(map(bytes, (db or self.db).iter_prefix('')))
+
+    def _feed_keys(self, db: SqliteCollection = None):
+        return [entry['key'] for entry in (db or self.db).feed(b'func')]
+
+    def test_rejects_non_positive_size_limit(self):
+        self.assertRaises(ValueError, lambda: SqliteCollection(self.path, size_limit_mb=0))
+        self.assertRaises(ValueError, lambda: SqliteCollection(self.path, size_limit_mb=-1))
+
+    def test_size_limit_is_specified_in_megabytes(self):
+        db = SqliteCollection(self.path, default_database_name='mb', size_limit_mb=1.5)
+        self.assertEqual(1.5 * 2 ** 20, db.size_limit_bytes)
+        self.assertIsNone(SqliteCollection(self.path, default_database_name='none').size_limit_bytes)
+        self.assertEqual(self.limit_bytes, self.db.size_limit_bytes)
+
+    def test_size_in_bytes_tracks_writes_overwrites_and_deletes(self):
+        self.assertEqual(0, self.db.size_in_bytes)
+        self._put(b'func_a', 10)
+        self._put(b'func_b', 20)
+        self.assertEqual(30, self.db.size_in_bytes)
+
+        self._put(b'func_a', 5)
+        self.assertEqual(25, self.db.size_in_bytes)
+
+        del self.db[b'func_b']
+        self.assertEqual(5, self.db.size_in_bytes)
+
+    def test_nothing_is_evicted_at_or_below_the_limit(self):
+        for i in range(10):
+            self._put(f'func_{i}', 10)
+
+        self.assertEqual(100, self.db.size_in_bytes)
+        self.assertEqual(10, len(self._keys()))
+
+    def test_oldest_values_are_evicted_first(self):
+        # written in an order unrelated to key order
+        order = [b'func_c', b'func_a', b'func_d', b'func_b']
+        for key in order:
+            self._put(key, 30)
+
+        # 120 bytes is over the limit, so the first value written is evicted
+        self.assertEqual({b'func_a', b'func_d', b'func_b'}, self._keys())
+        self.assertNotIn(b'func_c', self.db)
+        self.assertEqual(90, self.db.size_in_bytes)
+
+        self._put(b'func_e', 30)
+        self.assertEqual({b'func_d', b'func_b', b'func_e'}, self._keys())
+
+    def test_a_large_write_evicts_as_many_values_as_needed(self):
+        for i in range(10):
+            self._put(f'func_{i}', 10)
+
+        self._put(b'func_big', 45)
+
+        self.assertEqual(
+            {f'func_{i}'.encode() for i in range(5, 10)} | {b'func_big'},
+            self._keys())
+        self.assertEqual(95, self.db.size_in_bytes)
+
+    def test_rewriting_a_key_moves_it_to_the_back_of_the_queue(self):
+        self._put(b'func_a', 30)
+        self._put(b'func_b', 30)
+        self._put(b'func_c', 30)
+        self._put(b'func_a', 30)
+        self._put(b'func_d', 30)
+
+        self.assertEqual({b'func_c', b'func_a', b'func_d'}, self._keys())
+
+    def test_growing_a_value_in_place_evicts_older_values(self):
+        self._put(b'func_a', 40)
+        self._put(b'func_b', 40)
+        self._put(b'func_b', 70)
+
+        self.assertEqual({b'func_b'}, self._keys())
+        self.assertEqual(70, self.db.size_in_bytes)
+
+    def test_reads_do_not_affect_eviction_order(self):
+        self._put(b'func_a', 40)
+        self._put(b'func_b', 40)
+        self.db[b'func_a']
+        self.assertIn(b'func_a', self.db)
+        self._put(b'func_c', 40)
+
+        self.assertEqual({b'func_b', b'func_c'}, self._keys())
+
+    def test_feed_entries_of_evicted_values_are_deleted(self):
+        self._put(b'func_a', 40)
+        self._put(b'func_b', 40)
+        self._put(b'func_b', 40)
+        self._put(b'func_c', 40)
+
+        self.assertEqual([b'func_b', b'func_b', b'func_c'], self._feed_keys())
+
+    def test_offset_is_unaffected_by_eviction(self):
+        self._put(b'func_a', 60)
+        self._put(b'func_b', 60)
+        feed = list(self.db.feed(b'func'))
+        self.assertEqual(feed[-1]['timestamp'], self.db.offset)
+
+    def test_a_value_exactly_at_the_limit_evicts_everything_else(self):
+        self._put(b'func_a', 10)
+        self._put(b'func_b', 10)
+        self._put(b'func_c', 100)
+
+        self.assertEqual({b'func_c'}, self._keys())
+        self.assertEqual(100, self.db.size_in_bytes)
+
+    def test_a_value_larger_than_the_limit_is_rejected_without_side_effects(self):
+        self._put(b'func_a', 50)
+
+        self.assertRaises(ValueError, lambda: self._put(b'func_b', 101))
+
+        self.assertEqual({b'func_a'}, self._keys())
+        self.assertEqual([b'func_a'], self._feed_keys())
+        self.assertEqual(50, self.db.size_in_bytes)
+
+    def test_limit_applies_per_namespace(self):
+        other = SqliteCollection(
+            self.path, default_database_name='other', size_limit_mb=self.limit_mb)
+        unlimited = SqliteCollection(self.path, default_database_name='unlimited')
+
+        for i in range(5):
+            self._put(f'func_{i}', 30, db=other)
+            self._put(f'func_{i}', 30, db=unlimited)
+        self._put(b'func_mine', 100)
+
+        self.assertEqual({b'func_mine'}, self._keys())
+        self.assertEqual({b'func_2', b'func_3', b'func_4'}, self._keys(other))
+        self.assertEqual(5, len(self._keys(unlimited)))
+        self.assertEqual(150, unlimited.size_in_bytes)
+        other.close()
+        unlimited.close()
+
+    def test_limit_is_enforced_only_by_writes_through_a_limited_instance(self):
+        self._put(b'func_a', 60)
+
+        unlimited = SqliteCollection(self.path)
+        self._put(b'func_b', 60, db=unlimited)
+        self.assertEqual({b'func_a', b'func_b'}, self._keys())
+
+        self._put(b'func_c', 10)
+        self.assertEqual({b'func_b', b'func_c'}, self._keys())
+        unlimited.close()
+
+    def test_eviction_order_is_shared_between_instances(self):
+        second = SqliteCollection(self.path, size_limit_mb=self.limit_mb)
+        self._put(b'func_a', 40)
+        self._put(b'func_b', 40, db=second)
+        self._put(b'func_c', 40)
+
+        self.assertEqual({b'func_b', b'func_c'}, self._keys(second))
+        second.close()
+
+    def test_expired_values_purged_by_ttl_are_subtracted_from_the_size(self):
+        clock = FakeClock()
+        with patch('conjure.storage.time.time', clock):
+            db = SqliteCollection(
+                self.path, default_database_name='ttl',
+                ttl=10, size_limit_mb=self.limit_mb)
+            self._put(b'func_a', 60, db=db)
+            clock.advance(11)
+            self._put(b'func_b', 60, db=db)
+
+            self.assertEqual(60, db.size_in_bytes)
+            self.assertEqual({b'func_b'}, self._keys(db))
+            db.close()
+
+    def test_migrates_version_2_files(self):
+        self.db.destroy()
+
+        # a file written by the previous version of conjure
+        conn = sqlite3.connect(self.path, isolation_level=None)
+        SqliteCollection._create_schema_v1(conn)
+        SqliteCollection._migrate_to_v2(conn)
+        for key in (b'func_c', b'func_a', b'func_b'):
+            conn.execute(
+                'INSERT INTO data (namespace, key, value) VALUES (?, ?, ?)',
+                ('data', key, b'x' * 30))
+        conn.execute(
+            'INSERT INTO data (namespace, key, value) VALUES (?, ?, ?)',
+            ('other', b'func_z', b'x' * 7))
+        conn.execute('PRAGMA user_version = 2')
+        conn.close()
+
+        self.db = SqliteCollection(self.path, size_limit_mb=self.limit_mb)
+        version = self.db._connection.execute('PRAGMA user_version').fetchone()[0]
+        self.assertEqual(SqliteCollection.SCHEMA_VERSION, version)
+        self.assertEqual(90, self.db.size_in_bytes)
+        self.assertEqual(7, SqliteCollection(self.path, default_database_name='other').size_in_bytes)
+
+        # pre-existing values are evicted in the order they were inserted
+        self._put(b'func_new', 30)
+        self.assertEqual({b'func_a', b'func_b', b'func_new'}, self._keys())
