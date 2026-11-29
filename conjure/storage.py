@@ -140,7 +140,9 @@ class S3Collection(Collection):
                 Bucket=self.bucket,
                 ACL=self.acl,
                 ExpectedBucketOwner=get_account_id())
-        except self.client.exceptions.BucketAlreadyExists:
+        except (
+                self.client.exceptions.BucketAlreadyExists,
+                self.client.exceptions.BucketAlreadyOwnedByYou):
             pass
 
         if self.cors_enabled:
@@ -149,8 +151,20 @@ class S3Collection(Collection):
                 CORSConfiguration={
                     'CORSRules': [
                         {
-                            'AllowedMethods': ['GET'],
+                            'AllowedMethods': ['GET', 'HEAD'],
                             'AllowedOrigins': ['*'],
+                            # browsers may send a preflight for the Range
+                            # header, so it must be explicitly allowed
+                            'AllowedHeaders': ['Range'],
+                            # allow client-side code to read the headers
+                            # needed to interpret partial (206) responses
+                            'ExposeHeaders': [
+                                'Accept-Ranges',
+                                'Content-Range',
+                                'Content-Length',
+                                'Content-Encoding',
+                                'ETag',
+                            ],
                             'MaxAgeSeconds': 3000
                         }
                     ]
